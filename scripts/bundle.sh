@@ -24,5 +24,8 @@ sed "s/__VERSION__/${VERSION}/g" bundle/Info.plist > "$APP/Contents/Info.plist"
 # Ad-hoc signature: enough for local notifications / login items.
 codesign --force --sign - --timestamp=none "$APP"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
+# Tell Launch Services about the (possibly new) icon.
+touch "$APP"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
 
 echo "Built $APP (v${VERSION})"
