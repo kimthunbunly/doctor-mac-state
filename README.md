@@ -10,7 +10,10 @@ indicator: an icon plus a number, nothing else.
 - Template SF Symbols that follow light/dark mode
 - Monospaced digits, so the width doesn't jump when numbers change
 - Numbers turn red above 90%
-- Click any item for short details (usage, cores and load, memory breakdown, free disk space)
+- One combined item by default (fits next to the MacBook notch), or separate items
+- Click for details: usage, cores and load, memory breakdown, free disk space,
+  and the top 3 apps by CPU and by memory
+- Show/hide each metric; settings are saved
 - No Dock icon, low CPU use of its own
 
 ## Status
@@ -19,8 +22,8 @@ indicator: an icon plus a number, nothing else.
 |---|---|---|
 | 1 | Project setup, `.app` bundle script, CPU item | ✅ done |
 | 2 | RAM and Disk items, detail lines in menus | ✅ done |
-| 3 | Top apps in menus, show/hide toggles, saved settings | ⏳ next |
-| 4 | Notifications (thresholds, duration, cooldown) | planned |
+| 3 | Top apps in menus, show/hide toggles, combined item, saved settings | ✅ done |
+| 4 | Notifications (thresholds, duration, cooldown) | ⏳ next |
 | 5 | CPU temperature (Apple Silicon sensors, SMC fallback) | planned |
 | 6 | Launch at Login, polish | planned |
 
@@ -66,6 +69,61 @@ pkill -x macstate; cp -R target/MacState.app /Applications/ && open /Application
 
 Rearrange the items with ⌘-drag in the menu bar; macOS remembers the order.
 
+## Menu
+
+Click the item to see details and settings:
+
+```
+CPU
+  Usage: 23%
+  10 cores (6 performance + 4 efficiency)
+  Load average: 2.10  1.84  1.60
+  Top apps:
+      Brave Browser  —  27%
+      ...
+Memory
+  Used: 11.1 GB of 16 GB (70%)
+  App 3.6 GB · Wired 4.7 GB · Compressed 2.9 GB
+  Top apps:
+      Brave Browser  —  3.6 GB
+      ...
+Disk (Macintosh HD)
+  Used: 467.8 GB of 494.4 GB (95%)
+  Free: 26.6 GB
+──────────
+✓ Show CPU
+✓ Show Memory
+✓ Show Disk
+✓ Combine into One Item
+──────────
+Quit MacState                 ⌘Q
+```
+
+Top apps group helper processes under their app (all "Google Chrome Helper"
+processes count as "Google Chrome"). Memory is the app's footprint, like the
+Memory column in Activity Monitor.
+
+## Settings
+
+Saved to `~/Library/Application Support/MacState/config.json`:
+
+```json
+{
+  "version": 1,
+  "combined": true,
+  "show": { "cpu": true, "ram": true, "disk": true }
+}
+```
+
+Reset everything with `rm -rf ~/Library/Application\ Support/MacState`.
+
+## Debugging
+
+```sh
+# Render the menu bar items to PNGs and log the menu text
+MACSTATE_SNAPSHOT=/tmp/macstate-snap RUST_LOG=debug target/MacState.app/Contents/MacOS/macstate
+```
+
 ## How values are measured
 
 | Item | Source |
@@ -80,7 +138,8 @@ Rearrange the items with ⌘-drag in the menu bar; macOS remembers the order.
 src/main.rs          app setup, 2 s timer
 src/menubar.rs       status items, icons, menus
 src/details.rs       detail lines shown in the menus
-src/metrics/         cpu.rs, ram.rs, disk.rs
+src/config.rs        settings load/save
+src/metrics/         cpu.rs, ram.rs, disk.rs, procs.rs (top apps)
 bundle/Info.plist    bundle metadata
 scripts/bundle.sh    build + bundle + sign
 ```

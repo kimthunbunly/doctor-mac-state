@@ -13,11 +13,27 @@ pub struct Config {
     pub version: u32,
     /// Show all metrics in one menu bar item (saves space next to the notch).
     pub combined: bool,
+    /// Which metrics are shown in the menu bar.
+    pub show: ShowFlags,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShowFlags {
+    pub cpu: bool,
+    pub ram: bool,
+    pub disk: bool,
+}
+
+impl Default for ShowFlags {
+    fn default() -> Self {
+        Self { cpu: true, ram: true, disk: true }
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { version: 1, combined: true }
+        Self { version: 1, combined: true, show: ShowFlags::default() }
     }
 }
 

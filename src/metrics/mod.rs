@@ -3,6 +3,7 @@
 
 pub mod cpu;
 pub mod disk;
+pub mod procs;
 pub mod ram;
 
 use std::time::{Duration, Instant};

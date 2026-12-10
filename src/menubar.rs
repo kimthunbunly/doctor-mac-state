@@ -28,7 +28,7 @@ use objc2_foundation::{
 };
 
 /// Max detail lines per metric (unused ones are hidden).
-const MAX_DETAIL_LINES: usize = 4;
+const MAX_DETAIL_LINES: usize = 8;
 /// Point size of the inline icons in combined mode.
 const ICON_POINT_SIZE: f64 = 13.0;
 
@@ -41,6 +41,20 @@ pub enum MetricKind {
 
 impl MetricKind {
     pub const ALL: [MetricKind; 3] = [MetricKind::Cpu, MetricKind::Ram, MetricKind::Disk];
+
+    fn index(self) -> isize {
+        MetricKind::ALL.iter().position(|k| *k == self).unwrap() as isize
+    }
+    fn from_index(i: isize) -> Option<Self> {
+        MetricKind::ALL.get(usize::try_from(i).ok()?).copied()
+    }
+    fn show_label(self) -> &'static str {
+        match self {
+            MetricKind::Cpu => "Show CPU",
+            MetricKind::Ram => "Show Memory",
+            MetricKind::Disk => "Show Disk",
+        }
+    }
 
     fn symbol(self) -> &'static str {
         match self {
@@ -103,6 +117,24 @@ impl Reading {
 #[derive(Debug, Clone, Copy)]
 pub enum Action {
     ToggleCombined,
+    ToggleShow(MetricKind),
+}
+
+/// One line of detail text in a menu.
+#[derive(Debug, Clone)]
+pub struct DetailLine {
+    pub text: String,
+    /// Indented (e.g. the entries of a "Top apps" list).
+    pub indent: bool,
+}
+
+impl DetailLine {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self { text: text.into(), indent: false }
+    }
+    pub fn indented(text: impl Into<String>) -> Self {
+        Self { text: text.into(), indent: true }
+    }
 }
 
 thread_local! {
@@ -182,6 +214,13 @@ define_class!(
         fn toggle_combined(&self, _sender: Option<&AnyObject>) {
             fire_action(Action::ToggleCombined);
         }
+
+        #[unsafe(method(toggleShow:))]
+        fn toggle_show(&self, sender: &NSMenuItem) {
+            if let Some(k) = MetricKind::from_index(sender.tag()) {
+                fire_action(Action::ToggleShow(k));
+            }
+        }
     }
 );
 
@@ -211,15 +250,18 @@ pub struct MenuBar {
     handler: Retained<MenuHandler>,
     font: Retained<NSFont>,
     combined: bool,
+    /// Metrics shown, in display order.
+    visible: Vec<MetricKind>,
 }
 
 impl MenuBar {
-    pub fn new(combined: bool, mtm: MainThreadMarker) -> Self {
+    pub fn new(combined: bool, visible: Vec<MetricKind>, mtm: MainThreadMarker) -> Self {
         let font = NSFont::monospacedDigitSystemFontOfSize_weight(
             NSFont::systemFontSize(),
             unsafe { NSFontWeightRegular },
         );
-        let mut bar = Self { entries: Vec::new(), handler: MenuHandler::new(mtm), font, combined };
+        let mut bar =
+            Self { entries: Vec::new(), handler: MenuHandler::new(mtm), font, combined, visible };
         bar.build(mtm);
         bar
     }
@@ -229,23 +271,24 @@ impl MenuBar {
     }
 
     /// Switch layout: removes the current status items and creates new ones.
-    pub fn set_combined(&mut self, combined: bool, mtm: MainThreadMarker) {
+    pub fn set_layout(&mut self, combined: bool, visible: Vec<MetricKind>, mtm: MainThreadMarker) {
         let bar = NSStatusBar::systemStatusBar();
         for e in self.entries.drain(..) {
             bar.removeStatusItem(&e.item);
         }
         self.combined = combined;
+        self.visible = visible;
         self.build(mtm);
     }
 
     fn build(&mut self, mtm: MainThreadMarker) {
         if self.combined {
-            let e = self.make_entry(MetricKind::ALL.to_vec(), "macstate.combined", mtm);
+            let e = self.make_entry(self.visible.clone(), "macstate.combined", mtm);
             self.entries.push(e);
         } else {
             // macOS places each new status item to the LEFT of the previous ones,
             // so create them right-to-left to get: CPU  RAM  Disk.
-            for k in MetricKind::ALL.iter().rev() {
+            for k in self.visible.iter().rev() {
                 let e = self.make_entry(vec![*k], k.autosave_name(), mtm);
                 self.entries.push(e);
             }
@@ -293,6 +336,16 @@ impl MenuBar {
             details.push((*k, lines));
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        for k in MetricKind::ALL {
+            let shown = self.visible.contains(&k);
+            let it = menu_item(k.show_label(), Some(sel!(toggleShow:)), "", mtm);
+            unsafe { it.setTarget(Some(&self.handler)) };
+            it.setTag(k.index());
+            it.setState(if shown { NSControlStateValueOn } else { NSControlStateValueOff });
+            // Never allow hiding the last visible item: the app would become unreachable.
+            it.setEnabled(!(shown && self.visible.len() == 1));
+            menu.addItem(&it);
+        }
         let combine = menu_item("Combine into One Item", Some(sel!(toggleCombined:)), "", mtm);
         unsafe { combine.setTarget(Some(&self.handler)) };
         combine.setState(if self.combined { NSControlStateValueOn } else { NSControlStateValueOff });
@@ -382,9 +435,14 @@ impl MenuBar {
         Some(NSAttributedString::attributedStringWithAttachment(&att))
     }
 
+    /// True if any status menu is open (details then update every tick).
+    pub fn any_menu_open(&self) -> bool {
+        self.entries.iter().any(|e| e.watch.ivars().open.get())
+    }
+
     /// Rebuild detail lines for menus that are open (or, with `only_new`,
     /// just opened). `lines` produces the text for one metric.
-    pub fn refresh_details(&self, only_new: bool, lines: impl Fn(MetricKind) -> Vec<String>) {
+    pub fn refresh_details(&self, only_new: bool, lines: impl Fn(MetricKind) -> Vec<DetailLine>) {
         for e in &self.entries {
             let just_opened = e.watch.ivars().needs_refresh.replace(false);
             if !(just_opened || (!only_new && e.watch.ivars().open.get())) {
@@ -395,7 +453,8 @@ impl MenuBar {
                 for (i, it) in items.iter().enumerate() {
                     match text.get(i) {
                         Some(l) => {
-                            it.setTitle(&NSString::from_str(l));
+                            it.setTitle(&NSString::from_str(&l.text));
+                            it.setIndentationLevel(if l.indent { 1 } else { 0 });
                             it.setHidden(false);
                         }
                         None => it.setHidden(true),
