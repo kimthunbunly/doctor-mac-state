@@ -1,22 +1,36 @@
-//! Status bar items: SF Symbol template icon + monospaced-digit number,
-//! each with its own menu that starts with a few short detail lines.
+//! Status bar items: SF Symbol template icon + monospaced-digit number.
+//!
+//! Two layouts:
+//! - separate: one status item per metric (icon as the button image)
+//! - combined: one status item; icons are inline text attachments
+//!   (saves the padding macOS puts around each item — matters next to the notch)
+//!
+//! Each item's menu starts with short detail lines for its metrics.
 
 use std::cell::Cell;
+use std::path::Path;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{
+    define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
 use objc2_app_kit::{
-    NSCellImagePosition, NSColor, NSFont, NSFontAttributeName, NSFontWeightRegular,
-    NSForegroundColorAttributeName, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSAttributedStringAttachmentConveniences, NSBitmapImageFileType, NSCellImagePosition,
+    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSFontAttributeName,
+    NSFontWeightRegular, NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration,
+    NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSTextAttachment,
+    NSVariableStatusItemLength,
 };
 use objc2_foundation::{
-    ns_string, NSAttributedString, NSDictionary, NSObject, NSObjectProtocol, NSString,
+    ns_string, NSAttributedString, NSDictionary, NSMutableAttributedString, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
-/// Max detail lines per menu (unused ones are hidden).
+/// Max detail lines per metric (unused ones are hidden).
 const MAX_DETAIL_LINES: usize = 4;
+/// Point size of the inline icons in combined mode.
+const ICON_POINT_SIZE: f64 = 13.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricKind {
@@ -26,6 +40,8 @@ pub enum MetricKind {
 }
 
 impl MetricKind {
+    pub const ALL: [MetricKind; 3] = [MetricKind::Cpu, MetricKind::Ram, MetricKind::Disk];
+
     fn symbol(self) -> &'static str {
         match self {
             MetricKind::Cpu => "cpu",
@@ -61,20 +77,69 @@ impl MetricKind {
     }
 }
 
-// ---- menu delegate: tracks whether the menu is open --------------------------
+/// One metric's current display value.
+#[derive(Debug, Clone, Copy)]
+pub struct Reading {
+    pub kind: MetricKind,
+    pub value: Option<f64>,
+    /// Show the number in red.
+    pub alert: bool,
+}
+
+impl Reading {
+    /// `pad`: left-pad single digits with a figure space so the width stays
+    /// stable (used in combined mode, where a width change shifts later metrics).
+    fn text(&self, pad: bool) -> String {
+        let t = self.value.map(|v| self.kind.format(v)).unwrap_or_else(|| "--".into());
+        if pad && t.chars().filter(|c| c.is_ascii_digit()).count() == 1 {
+            format!("\u{2007}{t}")
+        } else {
+            t
+        }
+    }
+}
+
+/// Menu commands handled by the app.
+#[derive(Debug, Clone, Copy)]
+pub enum Action {
+    ToggleCombined,
+}
+
+thread_local! {
+    /// Called when any status menu opens, so details are fresh before it is drawn.
+    static OPEN_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
+    /// Called when a menu command is chosen.
+    static ACTION_HOOK: Cell<Option<fn(Action)>> = const { Cell::new(None) };
+}
+
+pub fn set_open_hook(f: fn()) {
+    OPEN_HOOK.with(|h| h.set(Some(f)));
+}
+
+pub fn set_action_hook(f: fn(Action)) {
+    ACTION_HOOK.with(|h| h.set(Some(f)));
+}
+
+fn fire_action(a: Action) {
+    if let Some(cb) = ACTION_HOOK.with(|h| h.get()) {
+        cb(a);
+    }
+}
+
+// ---- Objective-C helper classes ----------------------------------------------
 
 pub struct MenuWatchIvars {
     open: Cell<bool>,
-    /// Set when the menu opens; the app refreshes details on the next chance.
     needs_refresh: Cell<bool>,
 }
 
 define_class!(
+    /// Menu delegate: tracks whether the menu is open.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "MacStateMenuWatch"]
     #[ivars = MenuWatchIvars]
-    pub struct MenuWatch;
+    struct MenuWatch;
 
     unsafe impl NSObjectProtocol for MenuWatch {}
 
@@ -95,16 +160,6 @@ define_class!(
     }
 );
 
-thread_local! {
-    /// Called when any menu opens, so details are fresh before it is drawn.
-    static OPEN_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
-}
-
-/// Register a function to run when any status menu opens.
-pub fn set_open_hook(f: fn()) {
-    OPEN_HOOK.with(|h| h.set(Some(f)));
-}
-
 impl MenuWatch {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(MenuWatchIvars {
@@ -115,114 +170,186 @@ impl MenuWatch {
     }
 }
 
-// ---- status item -----------------------------------------------------------
+define_class!(
+    /// Target for menu item actions.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MacStateMenuHandler"]
+    struct MenuHandler;
 
-pub struct StatusItemView {
-    pub kind: MetricKind,
+    impl MenuHandler {
+        #[unsafe(method(toggleCombined:))]
+        fn toggle_combined(&self, _sender: Option<&AnyObject>) {
+            fire_action(Action::ToggleCombined);
+        }
+    }
+);
+
+impl MenuHandler {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+// ---- one status item ------------------------------------------------------------
+
+struct Entry {
     item: Retained<NSStatusItem>,
     #[allow(dead_code)] // keeps the menu alive alongside its delegate
     menu: Retained<NSMenu>,
     watch: Retained<MenuWatch>,
-    detail_items: Vec<Retained<NSMenuItem>>,
-    font: Retained<NSFont>,
-    last_text: String,
-    last_alert: bool,
+    kinds: Vec<MetricKind>,
+    details: Vec<(MetricKind, Vec<Retained<NSMenuItem>>)>,
+    /// Text last drawn; skips redundant redraws (keeps our CPU use low).
+    last_key: String,
 }
 
-impl StatusItemView {
-    pub fn new(kind: MetricKind, mtm: MainThreadMarker) -> Self {
-        let bar = NSStatusBar::systemStatusBar();
-        let item = bar.statusItemWithLength(NSVariableStatusItemLength);
-        item.setAutosaveName(Some(&NSString::from_str(kind.autosave_name())));
+// ---- the whole menu bar presence ------------------------------------------------
 
-        if let Some(button) = item.button(mtm) {
-            let desc = NSString::from_str(kind.description());
-            if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str(kind.symbol()),
-                Some(&desc),
-            ) {
-                img.setTemplate(true); // follows light/dark menu bar automatically
-                button.setImage(Some(&img));
-            }
-            button.setImagePosition(NSCellImagePosition::ImageLeft);
-            button.setToolTip(Some(&desc));
-        }
+pub struct MenuBar {
+    entries: Vec<Entry>,
+    handler: Retained<MenuHandler>,
+    font: Retained<NSFont>,
+    combined: bool,
+}
 
+impl MenuBar {
+    pub fn new(combined: bool, mtm: MainThreadMarker) -> Self {
         let font = NSFont::monospacedDigitSystemFontOfSize_weight(
             NSFont::systemFontSize(),
             unsafe { NSFontWeightRegular },
         );
+        let mut bar = Self { entries: Vec::new(), handler: MenuHandler::new(mtm), font, combined };
+        bar.build(mtm);
+        bar
+    }
 
-        // Menu: header, detail lines, separator, Quit.
+    pub fn is_combined(&self) -> bool {
+        self.combined
+    }
+
+    /// Switch layout: removes the current status items and creates new ones.
+    pub fn set_combined(&mut self, combined: bool, mtm: MainThreadMarker) {
+        let bar = NSStatusBar::systemStatusBar();
+        for e in self.entries.drain(..) {
+            bar.removeStatusItem(&e.item);
+        }
+        self.combined = combined;
+        self.build(mtm);
+    }
+
+    fn build(&mut self, mtm: MainThreadMarker) {
+        if self.combined {
+            let e = self.make_entry(MetricKind::ALL.to_vec(), "macstate.combined", mtm);
+            self.entries.push(e);
+        } else {
+            // macOS places each new status item to the LEFT of the previous ones,
+            // so create them right-to-left to get: CPU  RAM  Disk.
+            for k in MetricKind::ALL.iter().rev() {
+                let e = self.make_entry(vec![*k], k.autosave_name(), mtm);
+                self.entries.push(e);
+            }
+        }
+    }
+
+    fn make_entry(&self, kinds: Vec<MetricKind>, autosave: &str, mtm: MainThreadMarker) -> Entry {
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        item.setAutosaveName(Some(&NSString::from_str(autosave)));
+
+        if let Some(button) = item.button(mtm) {
+            if let [k] = kinds[..] {
+                let desc = NSString::from_str(k.description());
+                if let Some(img) = symbol_image(k, None) {
+                    button.setImage(Some(&img));
+                }
+                button.setImagePosition(NSCellImagePosition::ImageLeft);
+                // Keep the number tight against the icon: saves menu bar space.
+                button.setImageHugsTitle(true);
+                button.setToolTip(Some(&desc));
+            } else {
+                button.setImage(None);
+                button.setToolTip(Some(ns_string!("CPU, memory and disk usage")));
+            }
+        }
+
+        // Menu: [header + detail lines] per metric, then the common items.
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
-        menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(kind.header()), mtm));
-        let detail_items: Vec<_> = (0..MAX_DETAIL_LINES)
-            .map(|_| {
-                let it = NSMenuItem::new(mtm);
-                it.setEnabled(false); // info only, not clickable
-                it.setHidden(true);
-                menu.addItem(&it);
-                it
-            })
-            .collect();
+        let mut details = Vec::new();
+        for (i, k) in kinds.iter().enumerate() {
+            if i > 0 {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+            menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(k.header()), mtm));
+            let lines: Vec<_> = (0..MAX_DETAIL_LINES)
+                .map(|_| {
+                    let it = NSMenuItem::new(mtm);
+                    it.setEnabled(false); // info only, not clickable
+                    it.setHidden(true);
+                    menu.addItem(&it);
+                    it
+                })
+                .collect();
+            details.push((*k, lines));
+        }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&quit_item(mtm));
+        let combine = menu_item("Combine into One Item", Some(sel!(toggleCombined:)), "", mtm);
+        unsafe { combine.setTarget(Some(&self.handler)) };
+        combine.setState(if self.combined { NSControlStateValueOn } else { NSControlStateValueOff });
+        menu.addItem(&combine);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        // terminate: goes up the responder chain to NSApplication.
+        menu.addItem(&menu_item("Quit MacState", Some(sel!(terminate:)), "q", mtm));
 
         let watch = MenuWatch::new(mtm);
         menu.setDelegate(Some(ProtocolObject::from_ref(&*watch)));
         item.setMenu(Some(&menu));
 
-        let mut view = Self {
-            kind,
-            item,
-            menu,
-            watch,
-            detail_items,
-            font,
-            last_text: String::new(),
-            last_alert: false,
-        };
-        view.set_text("--".into(), false, mtm);
-        view
+        let mut e = Entry { item, menu, watch, kinds, details, last_key: String::new() };
+        let placeholder: Vec<_> =
+            e.kinds.iter().map(|&kind| Reading { kind, value: None, alert: false }).collect();
+        self.draw(&mut e, &placeholder, mtm);
+        e
     }
 
-    /// True while this item's menu is open (details should then update live).
-    pub fn menu_is_open(&self) -> bool {
-        self.watch.ivars().open.get()
-    }
-
-    /// True once after the menu opened; clears the flag.
-    pub fn take_needs_refresh(&self) -> bool {
-        self.watch.ivars().needs_refresh.replace(false)
-    }
-
-    pub fn set_details(&self, lines: &[String]) {
-        for (i, it) in self.detail_items.iter().enumerate() {
-            match lines.get(i) {
-                Some(l) => {
-                    it.setTitle(&NSString::from_str(l));
-                    it.setHidden(false);
-                }
-                None => it.setHidden(true),
-            }
+    /// Update the numbers shown in the menu bar.
+    pub fn update(&mut self, readings: &[Reading], mtm: MainThreadMarker) {
+        let mut entries = std::mem::take(&mut self.entries);
+        for e in &mut entries {
+            let mine: Vec<Reading> =
+                readings.iter().filter(|r| e.kinds.contains(&r.kind)).copied().collect();
+            self.draw(e, &mine, mtm);
         }
+        self.entries = entries;
     }
 
-    /// Update the number. `alert` turns it red.
-    pub fn update(&mut self, value: Option<f64>, alert: bool, mtm: MainThreadMarker) {
-        let text = value.map(|v| self.kind.format(v)).unwrap_or_else(|| "--".into());
-        self.set_text(text, alert, mtm);
-    }
-
-    fn set_text(&mut self, text: String, alert: bool, mtm: MainThreadMarker) {
-        // Skip redundant redraws: keeps our own CPU use minimal.
-        if text == self.last_text && alert == self.last_alert && !self.last_text.is_empty() {
+    fn draw(&self, e: &mut Entry, readings: &[Reading], mtm: MainThreadMarker) {
+        let pad = self.combined;
+        let key: String = readings.iter().map(|r| format!("{}{} ", r.text(pad), r.alert)).collect();
+        if key == e.last_key {
             return;
         }
-        let Some(button) = self.item.button(mtm) else { return };
-        // Leading space separates the icon from the number.
-        let s = NSString::from_str(&format!(" {text}"));
+        let Some(button) = e.item.button(mtm) else { return };
+        let title = NSMutableAttributedString::new();
+        for (i, r) in readings.iter().enumerate() {
+            if self.combined {
+                if i > 0 {
+                    title.appendAttributedString(&self.styled("  ", false));
+                }
+                if let Some(icon) = self.inline_icon(r.kind) {
+                    title.appendAttributedString(&icon);
+                }
+            }
+            // Thin space (U+2009) between icon and number: narrower than a normal space.
+            title.appendAttributedString(&self.styled(&format!("\u{2009}{}", r.text(pad)), r.alert));
+        }
+        button.setAttributedTitle(&title);
+        e.last_key = key;
+    }
+
+    /// Text in the monospaced-digit font; red if `alert`. Without a color
+    /// attribute the system picks the right menu bar color for light/dark.
+    fn styled(&self, text: &str, alert: bool) -> Retained<NSAttributedString> {
         let font: Retained<AnyObject> = Retained::into_super(Retained::into_super(self.font.clone()));
         let attrs: Retained<NSDictionary<NSString, AnyObject>> = if alert {
             let red: Retained<AnyObject> =
@@ -232,26 +359,106 @@ impl StatusItemView {
                 &[font, red],
             )
         } else {
-            // No color attribute: the system picks the right menu bar color.
             NSDictionary::from_retained_objects(&[unsafe { NSFontAttributeName }], &[font])
         };
-        let title = unsafe {
-            NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &s, Some(&attrs))
-        };
-        button.setAttributedTitle(&title);
-        self.last_text = text;
-        self.last_alert = alert;
+        unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &NSString::from_str(text),
+                Some(&attrs),
+            )
+        }
+    }
+
+    /// The metric's template symbol as an inline text attachment, vertically
+    /// centred on the digits.
+    fn inline_icon(&self, kind: MetricKind) -> Option<Retained<NSAttributedString>> {
+        let img = symbol_image(kind, Some(ICON_POINT_SIZE))?;
+        let size = img.size();
+        let att = NSTextAttachment::new();
+        att.setImage(Some(&img));
+        let y = ((self.font.capHeight() - size.height) / 2.0).round();
+        att.setBounds(NSRect::new(NSPoint::new(0.0, y), NSSize::new(size.width, size.height)));
+        Some(NSAttributedString::attributedStringWithAttachment(&att))
+    }
+
+    /// Rebuild detail lines for menus that are open (or, with `only_new`,
+    /// just opened). `lines` produces the text for one metric.
+    pub fn refresh_details(&self, only_new: bool, lines: impl Fn(MetricKind) -> Vec<String>) {
+        for e in &self.entries {
+            let just_opened = e.watch.ivars().needs_refresh.replace(false);
+            if !(just_opened || (!only_new && e.watch.ivars().open.get())) {
+                continue;
+            }
+            for (kind, items) in &e.details {
+                let text = lines(*kind);
+                for (i, it) in items.iter().enumerate() {
+                    match text.get(i) {
+                        Some(l) => {
+                            it.setTitle(&NSString::from_str(l));
+                            it.setHidden(false);
+                        }
+                        None => it.setHidden(true),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Debug aid: render each status button to a PNG in `dir`
+    /// (works without screen-recording permission — it draws our own views).
+    pub fn snapshot(&self, dir: &Path, mtm: MainThreadMarker) {
+        let _ = std::fs::create_dir_all(dir);
+        for (i, e) in self.entries.iter().enumerate() {
+            let Some(button) = e.item.button(mtm) else { continue };
+            let bounds = button.bounds();
+            let Some(rep) = button.bitmapImageRepForCachingDisplayInRect(bounds) else { continue };
+            button.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+            let props = NSDictionary::new();
+            if let Some(data) =
+                unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
+            {
+                let p = dir.join(format!("item{i}.png"));
+                match std::fs::write(&p, data.to_vec()) {
+                    Ok(()) => log::info!("snapshot {} ({}x{} pt)", p.display(), bounds.size.width, bounds.size.height),
+                    Err(err) => log::warn!("snapshot failed: {err}"),
+                }
+            }
+        }
     }
 }
 
-fn quit_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
-    let quit = unsafe {
+/// Template SF Symbol (follows light/dark), optionally at a given point size.
+fn symbol_image(kind: MetricKind, point_size: Option<f64>) -> Option<Retained<NSImage>> {
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(kind.symbol()),
+        Some(&NSString::from_str(kind.description())),
+    )?;
+    let img = match point_size {
+        Some(pt) => {
+            let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(pt, unsafe {
+                NSFontWeightRegular
+            });
+            img.imageWithSymbolConfiguration(&cfg)?
+        }
+        None => img,
+    };
+    img.setTemplate(true);
+    Some(img)
+}
+
+fn menu_item(
+    title: &str,
+    action: Option<objc2::runtime::Sel>,
+    key: &str,
+    mtm: MainThreadMarker,
+) -> Retained<NSMenuItem> {
+    unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
-            ns_string!("Quit MacState"),
-            Some(sel!(terminate:)),
-            ns_string!("q"),
+            &NSString::from_str(title),
+            action,
+            &NSString::from_str(key),
         )
-    };
-    quit
+    }
 }
