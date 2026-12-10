@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod disk;
 pub mod procs;
 pub mod ram;
+pub mod temp;
 
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ pub struct Sample {
     pub cpu_pct: Option<f64>,
     pub ram: Option<RamSample>,
     pub disk: Option<DiskSample>,
+    /// CPU temperature in °C (`None` if no sensor).
+    pub temp_c: Option<f64>,
 }
 
 /// Owns the `sysinfo::System` and refreshes only what is needed.
@@ -32,6 +35,7 @@ pub struct Sampler {
     ram: ram::RamMeter,
     disk: Option<DiskSample>,
     disk_read_at: Option<Instant>,
+    pub temp: temp::TempMeter,
 }
 
 impl Sampler {
@@ -47,6 +51,7 @@ impl Sampler {
             ram: ram::RamMeter::new(),
             disk: None,
             disk_read_at: None,
+            temp: temp::TempMeter::new(),
         }
     }
 
@@ -61,6 +66,7 @@ impl Sampler {
             self.disk_read_at = Some(now);
         }
 
-        Sample { cpu_pct, ram, disk: self.disk }
+        let temp_c = self.temp.read();
+        Sample { cpu_pct, ram, disk: self.disk, temp_c }
     }
 }

@@ -30,8 +30,9 @@ use std::time::Duration;
 
 const TICK_SECS: f64 = 2.0;
 
-/// Red-number limit in percent (Step 6 makes these configurable).
+/// Numbers turn red above these limits.
 const RED_PCT: f64 = 90.0;
+const RED_TEMP_C: f64 = 90.0;
 
 struct App {
     config: Config,
@@ -64,7 +65,8 @@ fn with_app(f: impl FnOnce(&mut App)) {
 }
 
 fn reading(kind: MetricKind, value: Option<f64>) -> Reading {
-    Reading { kind, value, alert: value.is_some_and(|v| v > RED_PCT) }
+    let limit = if kind == MetricKind::Temp { RED_TEMP_C } else { RED_PCT };
+    Reading { kind, value, alert: value.is_some_and(|v| v > limit) }
 }
 
 impl App {
@@ -77,6 +79,7 @@ impl App {
                 reading(MetricKind::Cpu, s.cpu_pct),
                 reading(MetricKind::Ram, s.ram.map(|r| r.pct)),
                 reading(MetricKind::Disk, s.disk.map(|d| d.used_pct)),
+                reading(MetricKind::Temp, s.temp_c),
             ],
             mtm,
         );
@@ -99,7 +102,7 @@ impl App {
                     p.refresh();
                 }
                 for k in MetricKind::ALL {
-                    for l in details::lines(k, &self.last, &self.cpu_info, self.procs.as_ref()) {
+                    for l in details::lines(k, &self.last, &self.cpu_info, self.procs.as_ref(), self.temp_source()) {
                         log::info!("{k:?} | {}{}", if l.indent { "    " } else { "" }, l.text);
                     }
                 }
@@ -108,13 +111,22 @@ impl App {
     }
 
     fn refresh_details(&self, only_new: bool) {
+        let temp = self.temp_source();
         self.bar.refresh_details(only_new, |k| {
-            details::lines(k, &self.last, &self.cpu_info, self.procs.as_ref())
+            details::lines(k, &self.last, &self.cpu_info, self.procs.as_ref(), temp)
         });
     }
 
+    fn temp_source(&self) -> details::TempSource {
+        (self.sampler.temp.source_name(), self.sampler.temp.sensor_count())
+    }
+
+    fn temp_available(&self) -> bool {
+        self.sampler.temp.available()
+    }
+
     fn check_alerts(&mut self) {
-        let fired = self.alerts.check(&self.last, None, &self.config.alerts);
+        let fired = self.alerts.check(&self.last, self.last.temp_c, &self.config.alerts);
         if fired.is_empty() {
             return;
         }
@@ -130,7 +142,10 @@ impl App {
     }
 
     fn menu_model(&self) -> MenuModel {
-        let alert_metrics = vec![Metric::Cpu, Metric::Ram, Metric::Disk];
+        let mut alert_metrics = vec![Metric::Cpu, Metric::Ram, Metric::Disk];
+        if self.temp_available() {
+            alert_metrics.push(Metric::Temp);
+        }
         let alert_on = alert_metrics
             .iter()
             .copied()
@@ -176,7 +191,7 @@ impl App {
     }
 
     fn visible(&self) -> Vec<MetricKind> {
-        visible_kinds(&self.config)
+        visible_kinds(&self.config, self.temp_available())
     }
 
     fn relayout(&mut self, mtm: MainThreadMarker) {
@@ -198,10 +213,11 @@ impl App {
                     MetricKind::Cpu => &mut s.cpu,
                     MetricKind::Ram => &mut s.ram,
                     MetricKind::Disk => &mut s.disk,
+                    MetricKind::Temp => &mut s.temp,
                 };
                 *flag = !*flag;
                 // Never hide everything (the menu also disables this case).
-                if !(s.cpu || s.ram || s.disk) {
+                if !(s.cpu || s.ram || s.disk || s.temp) {
                     s.cpu = true;
                 }
                 self.relayout(mtm);
@@ -233,15 +249,21 @@ fn edit_thresholds(mtm: MainThreadMarker) {
     }
 }
 
+/// Metrics that can be shown on this Mac (temperature needs a sensor).
+fn available_kinds(temp_available: bool) -> Vec<MetricKind> {
+    MetricKind::ALL.into_iter().filter(|k| *k != MetricKind::Temp || temp_available).collect()
+}
+
 /// Metrics to show, in display order. Never empty (falls back to CPU).
-fn visible_kinds(config: &Config) -> Vec<MetricKind> {
+fn visible_kinds(config: &Config, temp_available: bool) -> Vec<MetricKind> {
     let s = &config.show;
-    let v: Vec<_> = MetricKind::ALL
+    let v: Vec<_> = available_kinds(temp_available)
         .into_iter()
         .filter(|k| match k {
             MetricKind::Cpu => s.cpu,
             MetricKind::Ram => s.ram,
             MetricKind::Disk => s.disk,
+            MetricKind::Temp => s.temp,
         })
         .collect();
     if v.is_empty() { vec![MetricKind::Cpu] } else { v }
@@ -261,13 +283,24 @@ fn main() {
     // No Dock icon even when run outside the bundle (LSUIElement covers the bundle case).
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
+    if std::env::var_os("MACSTATE_SENSORS").is_some() {
+        metrics::temp::log_all_sensors();
+        return;
+    }
     let config = Config::load();
     log::info!("config: {config:?}");
 
-    let bar = MenuBar::new(config.combined, visible_kinds(&config), mtm);
+    let sampler = Sampler::new();
+    let temp_ok = sampler.temp.available();
+    let bar = MenuBar::new(
+        config.combined,
+        visible_kinds(&config, temp_ok),
+        available_kinds(temp_ok),
+        mtm,
+    );
     let mut state = App {
         config,
-        sampler: Sampler::new(),
+        sampler,
         last: Sample::default(),
         cpu_info: CpuInfo::read(),
         procs: ProcTracker::new(),

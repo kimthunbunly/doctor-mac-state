@@ -69,7 +69,16 @@ fn top_lines(out: &mut Vec<DetailLine>, apps: &[AppUsage], value: impl Fn(&AppUs
     }
 }
 
-pub fn lines(kind: MetricKind, s: &Sample, cpu: &CpuInfo, procs: Option<&ProcTracker>) -> Vec<DetailLine> {
+/// Where the temperature comes from: (source name, number of sensors).
+pub type TempSource = (&'static str, usize);
+
+pub fn lines(
+    kind: MetricKind,
+    s: &Sample,
+    cpu: &CpuInfo,
+    procs: Option<&ProcTracker>,
+    temp: TempSource,
+) -> Vec<DetailLine> {
     let mut out = Vec::new();
     match kind {
         MetricKind::Cpu => {
@@ -119,6 +128,13 @@ pub fn lines(kind: MetricKind, s: &Sample, cpu: &CpuInfo, procs: Option<&ProcTra
             }
             None => out.push(DetailLine::new("Disk info unavailable")),
         },
+        MetricKind::Temp => {
+            out.push(DetailLine::new(match s.temp_c {
+                Some(t) => format!("CPU: {t:.0}°C"),
+                None => "CPU: no reading".into(),
+            }));
+            out.push(DetailLine::new(format!("Average of {} sensors ({})", temp.1, temp.0)));
+        }
     }
     out
 }

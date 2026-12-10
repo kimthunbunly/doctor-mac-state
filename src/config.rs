@@ -71,11 +71,12 @@ pub struct ShowFlags {
     pub cpu: bool,
     pub ram: bool,
     pub disk: bool,
+    pub temp: bool,
 }
 
 impl Default for ShowFlags {
     fn default() -> Self {
-        Self { cpu: true, ram: true, disk: true }
+        Self { cpu: true, ram: true, disk: true, temp: true }
     }
 }
 

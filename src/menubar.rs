@@ -38,10 +38,12 @@ pub enum MetricKind {
     Cpu,
     Ram,
     Disk,
+    Temp,
 }
 
 impl MetricKind {
-    pub const ALL: [MetricKind; 3] = [MetricKind::Cpu, MetricKind::Ram, MetricKind::Disk];
+    pub const ALL: [MetricKind; 4] =
+        [MetricKind::Cpu, MetricKind::Ram, MetricKind::Disk, MetricKind::Temp];
 
     fn index(self) -> isize {
         MetricKind::ALL.iter().position(|k| *k == self).unwrap() as isize
@@ -54,6 +56,7 @@ impl MetricKind {
             MetricKind::Cpu => "Show CPU",
             MetricKind::Ram => "Show Memory",
             MetricKind::Disk => "Show Disk",
+            MetricKind::Temp => "Show Temperature",
         }
     }
 
@@ -62,6 +65,7 @@ impl MetricKind {
             MetricKind::Cpu => "cpu",
             MetricKind::Ram => "memorychip",
             MetricKind::Disk => "internaldrive",
+            MetricKind::Temp => "thermometer.medium",
         }
     }
     fn description(self) -> &'static str {
@@ -69,6 +73,7 @@ impl MetricKind {
             MetricKind::Cpu => "CPU usage",
             MetricKind::Ram => "Memory usage",
             MetricKind::Disk => "Disk usage",
+            MetricKind::Temp => "CPU temperature",
         }
     }
     fn header(self) -> &'static str {
@@ -76,6 +81,7 @@ impl MetricKind {
             MetricKind::Cpu => "CPU",
             MetricKind::Ram => "Memory",
             MetricKind::Disk => "Disk (Macintosh HD)",
+            MetricKind::Temp => "CPU Temperature",
         }
     }
     fn autosave_name(self) -> &'static str {
@@ -83,11 +89,13 @@ impl MetricKind {
             MetricKind::Cpu => "macstate.cpu",
             MetricKind::Ram => "macstate.ram",
             MetricKind::Disk => "macstate.disk",
+            MetricKind::Temp => "macstate.temp",
         }
     }
     fn format(self, v: f64) -> String {
         match self {
             MetricKind::Cpu | MetricKind::Ram | MetricKind::Disk => format!("{:.0}%", v),
+            MetricKind::Temp => format!("{:.0}°", v),
         }
     }
 }
@@ -312,16 +320,23 @@ pub struct MenuBar {
     combined: bool,
     /// Metrics shown, in display order.
     visible: Vec<MetricKind>,
+    /// Metrics that can be shown at all (temperature needs a sensor).
+    available: Vec<MetricKind>,
 }
 
 impl MenuBar {
-    pub fn new(combined: bool, visible: Vec<MetricKind>, mtm: MainThreadMarker) -> Self {
+    pub fn new(
+        combined: bool,
+        visible: Vec<MetricKind>,
+        available: Vec<MetricKind>,
+        mtm: MainThreadMarker,
+    ) -> Self {
         let font = NSFont::monospacedDigitSystemFontOfSize_weight(
             NSFont::systemFontSize(),
             unsafe { NSFontWeightRegular },
         );
         let mut bar =
-            Self { entries: Vec::new(), handler: MenuHandler::new(mtm), font, combined, visible };
+            Self { entries: Vec::new(), handler: MenuHandler::new(mtm), font, combined, visible, available };
         bar.build(mtm);
         bar
     }
@@ -396,7 +411,7 @@ impl MenuBar {
             details.push((*k, lines));
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        for k in MetricKind::ALL {
+        for k in self.available.clone() {
             let shown = self.visible.contains(&k);
             let it = menu_item(k.show_label(), Some(sel!(toggleShow:)), "", mtm);
             unsafe { it.setTarget(Some(&self.handler)) };
