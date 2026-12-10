@@ -1,9 +1,13 @@
 //! MacState — menu bar system monitor.
 
+mod alerts;
 mod config;
 mod details;
 mod menubar;
 mod metrics;
+mod notify;
+mod settings_ui;
+mod watch;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -16,7 +20,10 @@ use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
 
 use config::Config;
 use details::CpuInfo;
-use menubar::{Action, MenuBar, MetricKind, Reading};
+use alerts::Metric;
+use menubar::{Action, MenuBar, MenuModel, MetricKind, Reading};
+use notify::{Notifier, Permission};
+use watch::AlertEngine;
 use metrics::procs::ProcTracker;
 use metrics::{Sample, Sampler};
 use std::time::Duration;
@@ -34,6 +41,8 @@ struct App {
     /// Top apps; `None` if process listing is unavailable.
     procs: Option<ProcTracker>,
     bar: MenuBar,
+    alerts: AlertEngine,
+    notifier: Notifier,
     ticks: u64,
     /// MACSTATE_SNAPSHOT=<dir>: write PNGs of the menu bar items (debug aid).
     snapshot_dir: Option<PathBuf>,
@@ -79,6 +88,7 @@ impl App {
             }
         }
         self.refresh_details(false);
+        self.check_alerts();
 
         self.ticks += 1;
         if self.ticks == 3 {
@@ -103,11 +113,66 @@ impl App {
         });
     }
 
+    fn check_alerts(&mut self) {
+        let fired = self.alerts.check(&self.last, None, &self.config.alerts);
+        if fired.is_empty() {
+            return;
+        }
+        // Fresh top-app data for the message.
+        if let Some(p) = self.procs.as_mut() {
+            p.refresh_if_older(Duration::from_secs(2));
+        }
+        for f in fired {
+            let n = watch::notice(&f, &self.last, self.procs.as_ref());
+            log::info!("alert {:?} {:?}: {}", f.metric, f.level, n.title);
+            self.notifier.send(&n.id, &n.title, &n.body, n.sound);
+        }
+    }
+
+    fn menu_model(&self) -> MenuModel {
+        let alert_metrics = vec![Metric::Cpu, Metric::Ram, Metric::Disk];
+        let alert_on = alert_metrics
+            .iter()
+            .copied()
+            .filter(|m| watch::rule_config(&self.config.alerts, *m).enabled)
+            .collect();
+        let permission_problem = match notify::permission() {
+            Permission::Denied => Some("Notifications are turned off for MacState"),
+            Permission::Unavailable => Some("Notifications need MacState.app (not cargo run)"),
+            _ => None,
+        };
+        MenuModel { alert_on, alert_metrics, permission_problem }
+    }
+
     fn on_menu_open(&mut self) {
         if let Some(p) = self.procs.as_mut() {
             p.refresh_if_older(Duration::from_secs(1));
         }
+        self.bar.sync(&self.menu_model());
         self.refresh_details(true);
+        self.notifier.refresh_permission(); // for the next time the menu opens
+    }
+
+    fn send_test_notifications(&self) {
+        let top = self
+            .procs
+            .as_ref()
+            .and_then(|p| p.top_mem(1).into_iter().next())
+            .map(|a| format!(" — top app: {} ({})", a.name, details::fmt_mem(a.mem_bytes)))
+            .unwrap_or_default();
+        let ram = self.last.ram.map(|r| r.pct).unwrap_or(0.0);
+        self.notifier.send(
+            "test-warning",
+            &format!("⚠️ Test: RAM is {ram:.0}% full{top}"),
+            "Test warning (silent). Click to open Activity Monitor.",
+            false,
+        );
+        self.notifier.send(
+            "disk-test-critical",
+            "💾 Test: Disk almost full",
+            "Test critical alert (with sound). Click to open Storage settings.",
+            true,
+        );
     }
 
     fn visible(&self) -> Vec<MetricKind> {
@@ -141,7 +206,30 @@ impl App {
                 }
                 self.relayout(mtm);
             }
+            Action::ToggleAlert(m) => {
+                let r = watch::rule_config_mut(&mut self.config.alerts, m);
+                r.enabled = !r.enabled;
+                self.config.save();
+            }
+            Action::SendTestNotification => self.send_test_notifications(),
+            Action::OpenNotificationSettings => notify::open_notification_settings(),
+            Action::EditThresholds => {} // handled outside the borrow (modal dialog)
         }
+    }
+}
+
+/// Run the thresholds dialog without holding the app state borrowed, so the
+/// timer keeps ticking while it is open.
+fn edit_thresholds(mtm: MainThreadMarker) {
+    let mut current = None;
+    with_app(|app| current = Some(app.config.alerts.clone()));
+    let Some(current) = current else { return };
+    if let Some(new) = settings_ui::edit_thresholds(&current, mtm) {
+        with_app(|app| {
+            app.config.alerts = new;
+            app.config.save();
+            log::info!("thresholds saved: {:?}", app.config.alerts);
+        });
     }
 }
 
@@ -184,6 +272,8 @@ fn main() {
         cpu_info: CpuInfo::read(),
         procs: ProcTracker::new(),
         bar,
+        alerts: AlertEngine::load(),
+        notifier: Notifier::new(),
         ticks: 0,
         snapshot_dir: std::env::var_os("MACSTATE_SNAPSHOT").map(PathBuf::from),
     };
@@ -197,7 +287,10 @@ fn main() {
     menubar::set_action_hook(|action| {
         defer(move || {
             let mtm = MainThreadMarker::new().expect("main thread");
-            with_app(|app| app.handle(action, mtm));
+            match action {
+                Action::EditThresholds => edit_thresholds(mtm),
+                _ => with_app(|app| app.handle(action, mtm)),
+            }
         })
     });
 

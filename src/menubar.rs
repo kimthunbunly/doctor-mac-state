@@ -16,12 +16,13 @@ use objc2::{
     define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSAttributedStringAttachmentConveniences, NSBitmapImageFileType, NSCellImagePosition,
+    NSAttributedStringAttachmentConveniences, NSEvent, NSEventModifierFlags, NSBitmapImageFileType, NSCellImagePosition,
     NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSFontAttributeName,
     NSFontWeightRegular, NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration,
     NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSTextAttachment,
     NSVariableStatusItemLength,
 };
+use crate::alerts::Metric;
 use objc2_foundation::{
     ns_string, NSAttributedString, NSDictionary, NSMutableAttributedString, NSObject,
     NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -118,6 +119,33 @@ impl Reading {
 pub enum Action {
     ToggleCombined,
     ToggleShow(MetricKind),
+    ToggleAlert(Metric),
+    EditThresholds,
+    SendTestNotification,
+    OpenNotificationSettings,
+}
+
+/// Menu state that can change without rebuilding the status items.
+pub struct MenuModel {
+    /// Metrics whose alerts are switched on.
+    pub alert_on: Vec<Metric>,
+    /// Metrics that have an alert toggle (temperature only if a sensor exists).
+    pub alert_metrics: Vec<Metric>,
+    /// Shown greyed at the top of the Notifications submenu when not `None`.
+    pub permission_problem: Option<&'static str>,
+}
+
+fn alert_label(m: Metric) -> &'static str {
+    match m {
+        Metric::Cpu => "CPU Alerts",
+        Metric::Ram => "Memory Alerts",
+        Metric::Disk => "Disk Alerts",
+        Metric::Temp => "Temperature Alerts",
+    }
+}
+
+fn metric_index(m: Metric) -> isize {
+    Metric::ALL.iter().position(|x| *x == m).unwrap() as isize
 }
 
 /// One line of detail text in a menu.
@@ -163,6 +191,8 @@ fn fire_action(a: Action) {
 pub struct MenuWatchIvars {
     open: Cell<bool>,
     needs_refresh: Cell<bool>,
+    /// ⌥ was held when the menu opened: reveal hidden items.
+    option_held: Cell<bool>,
 }
 
 define_class!(
@@ -180,6 +210,9 @@ define_class!(
         fn menu_will_open(&self, _menu: &NSMenu) {
             self.ivars().open.set(true);
             self.ivars().needs_refresh.set(true);
+            self.ivars()
+                .option_held
+                .set(NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option));
             if let Some(cb) = OPEN_HOOK.with(|h| h.get()) {
                 cb();
             }
@@ -197,6 +230,7 @@ impl MenuWatch {
         let this = Self::alloc(mtm).set_ivars(MenuWatchIvars {
             open: Cell::new(false),
             needs_refresh: Cell::new(false),
+            option_held: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -213,6 +247,28 @@ define_class!(
         #[unsafe(method(toggleCombined:))]
         fn toggle_combined(&self, _sender: Option<&AnyObject>) {
             fire_action(Action::ToggleCombined);
+        }
+
+        #[unsafe(method(toggleAlert:))]
+        fn toggle_alert(&self, sender: &NSMenuItem) {
+            if let Some(m) = usize::try_from(sender.tag()).ok().and_then(|i| Metric::ALL.get(i)) {
+                fire_action(Action::ToggleAlert(*m));
+            }
+        }
+
+        #[unsafe(method(editThresholds:))]
+        fn edit_thresholds(&self, _sender: Option<&AnyObject>) {
+            fire_action(Action::EditThresholds);
+        }
+
+        #[unsafe(method(sendTestNotification:))]
+        fn send_test(&self, _sender: Option<&AnyObject>) {
+            fire_action(Action::SendTestNotification);
+        }
+
+        #[unsafe(method(openNotificationSettings:))]
+        fn open_notification_settings(&self, _sender: Option<&AnyObject>) {
+            fire_action(Action::OpenNotificationSettings);
         }
 
         #[unsafe(method(toggleShow:))]
@@ -239,6 +295,10 @@ struct Entry {
     watch: Retained<MenuWatch>,
     kinds: Vec<MetricKind>,
     details: Vec<(MetricKind, Vec<Retained<NSMenuItem>>)>,
+    alert_items: Vec<(Metric, Retained<NSMenuItem>)>,
+    permission_item: Retained<NSMenuItem>,
+    permission_settings_item: Retained<NSMenuItem>,
+    test_item: Retained<NSMenuItem>,
     /// Text last drawn; skips redundant redraws (keeps our CPU use low).
     last_key: String,
 }
@@ -351,6 +411,35 @@ impl MenuBar {
         combine.setState(if self.combined { NSControlStateValueOn } else { NSControlStateValueOff });
         menu.addItem(&combine);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        // Notifications submenu.
+        let sub = NSMenu::new(mtm);
+        sub.setAutoenablesItems(false);
+        let permission_item = NSMenuItem::new(mtm);
+        permission_item.setEnabled(false);
+        permission_item.setHidden(true);
+        sub.addItem(&permission_item);
+        let permission_settings_item =
+            self.action_item("Open Notification Settings…", sel!(openNotificationSettings:), mtm);
+        permission_settings_item.setHidden(true);
+        sub.addItem(&permission_settings_item);
+        let mut alert_items = Vec::new();
+        for m in Metric::ALL {
+            let it = self.action_item(alert_label(m), sel!(toggleAlert:), mtm);
+            it.setTag(metric_index(m));
+            sub.addItem(&it);
+            alert_items.push((m, it));
+        }
+        sub.addItem(&NSMenuItem::separatorItem(mtm));
+        sub.addItem(&self.action_item("Edit Thresholds…", sel!(editThresholds:), mtm));
+        let notif = menu_item("Notifications", None, "", mtm);
+        notif.setSubmenu(Some(&sub));
+        menu.addItem(&notif);
+        // Hidden test item: visible only when ⌥ is held while opening the menu.
+        let test_item = self.action_item("Send Test Notification", sel!(sendTestNotification:), mtm);
+        test_item.setHidden(true);
+        menu.addItem(&test_item);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
         // terminate: goes up the responder chain to NSApplication.
         menu.addItem(&menu_item("Quit MacState", Some(sel!(terminate:)), "q", mtm));
 
@@ -358,7 +447,18 @@ impl MenuBar {
         menu.setDelegate(Some(ProtocolObject::from_ref(&*watch)));
         item.setMenu(Some(&menu));
 
-        let mut e = Entry { item, menu, watch, kinds, details, last_key: String::new() };
+        let mut e = Entry {
+            item,
+            menu,
+            watch,
+            kinds,
+            details,
+            alert_items,
+            permission_item,
+            permission_settings_item,
+            test_item,
+            last_key: String::new(),
+        };
         let placeholder: Vec<_> =
             e.kinds.iter().map(|&kind| Reading { kind, value: None, alert: false }).collect();
         self.draw(&mut e, &placeholder, mtm);
@@ -433,6 +533,38 @@ impl MenuBar {
         let y = ((self.font.capHeight() - size.height) / 2.0).round();
         att.setBounds(NSRect::new(NSPoint::new(0.0, y), NSSize::new(size.width, size.height)));
         Some(NSAttributedString::attributedStringWithAttachment(&att))
+    }
+
+    fn action_item(&self, title: &str, action: objc2::runtime::Sel, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+        let it = menu_item(title, Some(action), "", mtm);
+        unsafe { it.setTarget(Some(&self.handler)) };
+        it
+    }
+
+    /// Update checkmarks and hidden items of menus that are about to open.
+    pub fn sync(&self, model: &MenuModel) {
+        for e in &self.entries {
+            if !e.watch.ivars().needs_refresh.get() {
+                continue;
+            }
+            for (m, it) in &e.alert_items {
+                it.setHidden(!model.alert_metrics.contains(m));
+                let on = model.alert_on.contains(m);
+                it.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            }
+            match model.permission_problem {
+                Some(msg) => {
+                    e.permission_item.setTitle(&NSString::from_str(msg));
+                    e.permission_item.setHidden(false);
+                    e.permission_settings_item.setHidden(false);
+                }
+                None => {
+                    e.permission_item.setHidden(true);
+                    e.permission_settings_item.setHidden(true);
+                }
+            }
+            e.test_item.setHidden(!e.watch.ivars().option_held.get());
+        }
     }
 
     /// True if any status menu is open (details then update every tick).
