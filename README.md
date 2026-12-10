@@ -184,3 +184,7 @@ scripts/install.sh     install to /Applications and start
 The measurement approach (RAM formula, temperature sensors and SMC key lists) is
 adapted from [Stats](https://github.com/exelban/stats) by Serhiy Mytrovtsiy (MIT).
 See [CREDITS](CREDITS).
+
+## License
+
+[MIT](LICENSE)
