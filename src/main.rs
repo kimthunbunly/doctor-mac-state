@@ -3,6 +3,7 @@
 mod alerts;
 mod config;
 mod details;
+mod login;
 mod menubar;
 mod metrics;
 mod notify;
@@ -26,7 +27,7 @@ use notify::{Notifier, Permission};
 use watch::AlertEngine;
 use metrics::procs::ProcTracker;
 use metrics::{Sample, Sampler};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TICK_SECS: f64 = 2.0;
 
@@ -45,6 +46,8 @@ struct App {
     alerts: AlertEngine,
     notifier: Notifier,
     ticks: u64,
+    /// Detects sleep/wake: a long gap between ticks.
+    last_tick: Instant,
     /// MACSTATE_SNAPSHOT=<dir>: write PNGs of the menu bar items (debug aid).
     snapshot_dir: Option<PathBuf>,
 }
@@ -66,17 +69,38 @@ fn with_app(f: impl FnOnce(&mut App)) {
 
 fn reading(kind: MetricKind, value: Option<f64>) -> Reading {
     let limit = if kind == MetricKind::Temp { RED_TEMP_C } else { RED_PCT };
-    Reading { kind, value, alert: value.is_some_and(|v| v > limit) }
+    Reading { kind, value, alert: value.is_some_and(|v| v > limit), suffix: None }
+}
+
+/// "(43°)" shown after the CPU percentage.
+fn temp_suffix(temp_c: Option<f64>) -> menubar::Suffix {
+    menubar::Suffix {
+        text: match temp_c {
+            Some(t) => format!("({t:.0}°)"),
+            None => "(--°)".into(),
+        },
+        alert: temp_c.is_some_and(|t| t > RED_TEMP_C),
+    }
 }
 
 impl App {
     fn tick(&mut self, mtm: MainThreadMarker) {
+        let gap = self.last_tick.elapsed();
+        self.last_tick = Instant::now();
+        if gap > Duration::from_secs(30) {
+            log::info!("woke up after {gap:?}: resetting alert timers");
+            self.alerts.reset_pending();
+        }
         let s = self.sampler.sample();
         log::debug!("sample: {s:?}");
         self.last = s;
+        let mut cpu = reading(MetricKind::Cpu, s.cpu_pct);
+        if temp_attached(&self.config, self.temp_available()) {
+            cpu.suffix = Some(temp_suffix(s.temp_c));
+        }
         self.bar.update(
             &[
-                reading(MetricKind::Cpu, s.cpu_pct),
+                cpu,
                 reading(MetricKind::Ram, s.ram.map(|r| r.pct)),
                 reading(MetricKind::Disk, s.disk.map(|d| d.used_pct)),
                 reading(MetricKind::Temp, s.temp_c),
@@ -156,7 +180,7 @@ impl App {
             Permission::Unavailable => Some("Notifications need MacState.app (not cargo run)"),
             _ => None,
         };
-        MenuModel { alert_on, alert_metrics, permission_problem }
+        MenuModel { alert_on, alert_metrics, permission_problem, launch_at_login: login::is_enabled() }
     }
 
     fn on_menu_open(&mut self) {
@@ -196,7 +220,8 @@ impl App {
 
     fn relayout(&mut self, mtm: MainThreadMarker) {
         self.config.save();
-        self.bar.set_layout(self.config.combined, self.visible(), mtm);
+        let checked = checked_kinds(&self.config, self.temp_available());
+        self.bar.set_layout(self.config.combined, self.visible(), checked, mtm);
         self.ticks = 0; // re-snapshot the new layout if enabled
         self.tick(mtm);
     }
@@ -229,6 +254,7 @@ impl App {
             }
             Action::SendTestNotification => self.send_test_notifications(),
             Action::OpenNotificationSettings => notify::open_notification_settings(),
+            Action::ToggleLaunchAtLogin => login::set_enabled(!login::is_enabled()),
             Action::EditThresholds => {} // handled outside the borrow (modal dialog)
         }
     }
@@ -254,7 +280,27 @@ fn available_kinds(temp_available: bool) -> Vec<MetricKind> {
     MetricKind::ALL.into_iter().filter(|k| *k != MetricKind::Temp || temp_available).collect()
 }
 
-/// Metrics to show, in display order. Never empty (falls back to CPU).
+/// Metrics switched on in settings (and available on this Mac).
+fn checked_kinds(config: &Config, temp_available: bool) -> Vec<MetricKind> {
+    let s = &config.show;
+    available_kinds(temp_available)
+        .into_iter()
+        .filter(|k| match k {
+            MetricKind::Cpu => s.cpu,
+            MetricKind::Ram => s.ram,
+            MetricKind::Disk => s.disk,
+            MetricKind::Temp => s.temp,
+        })
+        .collect()
+}
+
+/// Temperature is shown next to the CPU value ("10%(43°)") when both are on.
+fn temp_attached(config: &Config, temp_available: bool) -> bool {
+    temp_available && config.show.temp && config.show.cpu
+}
+
+/// Status items to show, in display order. Never empty (falls back to CPU).
+/// Temperature gets its own item only when CPU is hidden.
 fn visible_kinds(config: &Config, temp_available: bool) -> Vec<MetricKind> {
     let s = &config.show;
     let v: Vec<_> = available_kinds(temp_available)
@@ -263,7 +309,7 @@ fn visible_kinds(config: &Config, temp_available: bool) -> Vec<MetricKind> {
             MetricKind::Cpu => s.cpu,
             MetricKind::Ram => s.ram,
             MetricKind::Disk => s.disk,
-            MetricKind::Temp => s.temp,
+            MetricKind::Temp => s.temp && !s.cpu,
         })
         .collect();
     if v.is_empty() { vec![MetricKind::Cpu] } else { v }
@@ -295,6 +341,7 @@ fn main() {
     let bar = MenuBar::new(
         config.combined,
         visible_kinds(&config, temp_ok),
+        checked_kinds(&config, temp_ok),
         available_kinds(temp_ok),
         mtm,
     );
@@ -308,6 +355,7 @@ fn main() {
         alerts: AlertEngine::load(),
         notifier: Notifier::new(),
         ticks: 0,
+        last_tick: Instant::now(),
         snapshot_dir: std::env::var_os("MACSTATE_SNAPSHOT").map(PathBuf::from),
     };
     state.tick(mtm); // primes the CPU baseline

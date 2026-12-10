@@ -1,81 +1,56 @@
 # Doctor Mac State
 
+<img src="bundle/AppIcon.png" width="96" align="right" alt="MacState icon">
+
 A tiny macOS menu bar system monitor written in Rust. It looks like the battery
 indicator: an icon plus a number, nothing else.
 
 ```
-[cpu] 12%   [memorychip] 64%   [internaldrive] 48%   [thermometer] 52°
+[cpu] 12%(52°)   [memorychip] 64%   [internaldrive] 48%
 ```
 
-- Template SF Symbols that follow light/dark mode
-- Monospaced digits, so the width doesn't jump when numbers change
-- Numbers turn red above 90%
+- CPU usage with CPU temperature, memory, and disk usage
+- Template SF Symbols that follow light/dark mode; monospaced digits so the width doesn't jump
+- Numbers turn red above 90% (temperature above 90°C)
 - One combined item by default (fits next to the MacBook notch), or separate items
-- Click for details: usage, cores and load, memory breakdown, free disk space,
+- Click for details: usage, temperature, cores and load, memory breakdown, free disk space,
   and the top 3 apps by CPU and by memory
-- Show/hide each metric; settings are saved
-- No Dock icon, low CPU use of its own
-
-## Status
-
-| Step | Feature | State |
-|---|---|---|
-| 1 | Project setup, `.app` bundle script, CPU item | ✅ done |
-| 2 | RAM and Disk items, detail lines in menus | ✅ done |
-| 3 | Top apps in menus, show/hide toggles, combined item, saved settings | ✅ done |
-| 4 | Notifications (thresholds, duration, cooldown) | ⏳ next |
-| 5 | CPU temperature (Apple Silicon sensors, SMC fallback) | planned |
-| 6 | Launch at Login, polish | planned |
-
-See [PLAN.md](PLAN.md) for the full design.
+- Notifications when something **stays** high (not on brief spikes), with the app causing it
+- Launch at Login, settings saved, no Dock icon, under 1% CPU of its own
 
 ## Requirements
 
-- macOS 14 Sonoma or later (developed on Apple Silicon)
+- macOS 14 Sonoma or later (developed on an Apple Silicon M2 Pro; Intel should work via the SMC fallback)
 - Rust stable (`rustup` or Homebrew `rust`)
-- Xcode Command Line Tools (for `codesign`): `xcode-select --install`
+- Xcode Command Line Tools (for `codesign`, `iconutil`, `swift`): `xcode-select --install`
 
-## Build
+## Build and install
 
 ```sh
 git clone https://github.com/kimthunbunly/doctor-mac-state.git
 cd doctor-mac-state
-./scripts/bundle.sh            # release build → target/MacState.app
+./scripts/install.sh           # build → /Applications/MacState.app → start
 ```
 
-The script builds the binary, wraps it in an `.app` bundle with `bundle/Info.plist`
-(`LSUIElement` = no Dock icon), and signs it ad hoc. Notifications (coming in Step 4)
-only work when the app runs as a bundle, not via `cargo run`.
-
-## Run
+Or build without installing:
 
 ```sh
+./scripts/bundle.sh            # release build → target/MacState.app
 open target/MacState.app
 ```
 
-Quit from any item's menu (**Quit MacState**, ⌘Q) or with `pkill -x macstate`.
+The app must run as a bundle (`MacState.app`), not via `cargo run`: notifications
+and Launch at Login need a bundle identifier. `bundle.sh` signs it ad hoc.
 
-To see logs, run the binary inside the bundle from a terminal:
-
-```sh
-RUST_LOG=debug target/MacState.app/Contents/MacOS/macstate
-```
-
-## Install
-
-```sh
-pkill -x macstate; cp -R target/MacState.app /Applications/ && open /Applications/MacState.app
-```
-
-Rearrange the items with ⌘-drag in the menu bar; macOS remembers the order.
+Quit from the menu (**Quit MacState**, ⌘Q) or with `pkill -x macstate`.
+Rearrange items with ⌘-drag in the menu bar; macOS remembers the order.
 
 ## Menu
-
-Click the item to see details and settings:
 
 ```
 CPU
   Usage: 23%
+  Temperature: 52°C (average of 26 sensors)
   10 cores (6 performance + 4 efficiency)
   Load average: 2.10  1.84  1.60
   Top apps:
@@ -94,57 +69,118 @@ Disk (Macintosh HD)
 ✓ Show CPU
 ✓ Show Memory
 ✓ Show Disk
+✓ Show Temperature           (shown next to CPU: 12%(52°))
 ✓ Combine into One Item
 ──────────
-Quit MacState                 ⌘Q
+Notifications ▸              CPU / Memory / Disk / Temperature Alerts, Edit Thresholds…
+✓ Launch at Login
+──────────
+Quit MacState         ⌘Q
 ```
 
-Top apps group helper processes under their app (all "Google Chrome Helper"
-processes count as "Google Chrome"). Memory is the app's footprint, like the
-Memory column in Activity Monitor.
+Hold **⌥ Option** while opening the menu to reveal **Send Test Notification**.
+
+## Notifications
+
+On first launch macOS asks for permission. If you missed it: System Settings →
+Notifications → MacState.
+
+| Item | Warning               | Critical                 |
+|------|-----------------------|--------------------------|
+| CPU  | > 90% for 1 minute    | > 95% for 3 minutes      |
+| RAM  | > 85% for 1 minute    | > 95% for 1 minute       |
+| Disk | > 85% used            | > 95% used / < 5 GB free |
+| Temp | > 85°C for 30 seconds | > 95°C for 10 seconds    |
+
+- Brief spikes are ignored: the value must stay above the threshold for the whole time.
+- The same alert repeats at most every 15 minutes (disk: once a day), and only after the
+  value dropped 10% below the threshold and went high again.
+- Critical alerts play a sound; warnings are silent.
+- Clicking opens Activity Monitor (Storage settings for disk alerts).
+- Change thresholds with **Notifications ▸ Edit Thresholds…**; turn each metric's alerts on/off there too.
+
+Examples: `⚠️ RAM is 92% full — top app: Chrome (3.1 GB)`, `🔥 CPU is hot: 96°C`,
+`💾 Disk almost full — only 4.2 GB left`.
+
+## Launch at Login
+
+**Launch at Login** in the menu uses `SMAppService` (macOS 13+). Install to
+`/Applications` first (`./scripts/install.sh`). If macOS asks for approval, it opens
+System Settings → General → Login Items.
 
 ## Settings
 
-Saved to `~/Library/Application Support/MacState/config.json`:
+Saved in `~/Library/Application Support/MacState/`:
+
+- `config.json`: what to show, combined mode, alert thresholds
+- `alert_state.json`: when each alert last fired (so restarts don't re-alert)
 
 ```json
 {
   "version": 1,
   "combined": true,
-  "show": { "cpu": true, "ram": true, "disk": true }
+  "show": { "cpu": true, "ram": true, "disk": true, "temp": true },
+  "alerts": {
+    "cooldown_mins": 15.0,
+    "disk_cooldown_hours": 24.0,
+    "disk_crit_free_gb": 5.0,
+    "cpu":  { "enabled": true, "warn": 90.0, "warn_secs": 60.0, "crit": 95.0, "crit_secs": 180.0 },
+    "ram":  { "enabled": true, "warn": 85.0, "warn_secs": 60.0, "crit": 95.0, "crit_secs": 60.0 },
+    "disk": { "enabled": true, "warn": 85.0, "warn_secs": 0.0,  "crit": 95.0, "crit_secs": 0.0 },
+    "temp": { "enabled": true, "warn": 85.0, "warn_secs": 30.0, "crit": 95.0, "crit_secs": 10.0 }
+  }
 }
 ```
 
 Reset everything with `rm -rf ~/Library/Application\ Support/MacState`.
 
-## Debugging
-
-```sh
-# Render the menu bar items to PNGs and log the menu text
-MACSTATE_SNAPSHOT=/tmp/macstate-snap RUST_LOG=debug target/MacState.app/Contents/MacOS/macstate
-```
-
 ## How values are measured
 
 | Item | Source |
 |---|---|
-| CPU | Total usage from tick deltas (`sysinfo`), sampled every 2 s |
+| CPU | Total usage from tick deltas (`sysinfo`), every 2 s |
 | RAM | `host_statistics64`: app memory (internal − purgeable) + wired + compressed, the same figure as Activity Monitor's "Memory Used" |
-| Disk | Volume `/`, "available capacity for important usage" (counts purgeable space as free, like Finder), read every 60 s |
+| Disk | Volume `/`, "available capacity for important usage" (counts purgeable space as free, like Finder), every 60 s |
+| Temperature | Apple Silicon: average of the CPU die sensors from IOKit's HID event system (private API, like Stats); fallback: AppleSMC keys. Hidden if no sensor is found |
+| Top apps | `sysinfo` process list grouped by `.app` bundle; memory = `phys_footprint`. Refreshed only while a menu is open (and once a minute) |
+
+Apple has no public temperature API, so the sensor names/keys may change with new
+chips or macOS versions; the app then hides temperature instead of crashing.
+
+## Debugging
+
+```sh
+# Logs
+RUST_LOG=debug target/MacState.app/Contents/MacOS/macstate
+# Render the menu bar items to PNGs and log the menu text
+MACSTATE_SNAPSHOT=/tmp/macstate-snap target/MacState.app/Contents/MacOS/macstate
+# List every temperature sensor and SMC key on this Mac
+MACSTATE_SENSORS=1 target/MacState.app/Contents/MacOS/macstate
+# Unit tests (alert logic etc.)
+cargo test
+```
 
 ## Project layout
 
 ```
-src/main.rs          app setup, 2 s timer
-src/menubar.rs       status items, icons, menus
-src/details.rs       detail lines shown in the menus
-src/config.rs        settings load/save
-src/metrics/         cpu.rs, ram.rs, disk.rs, procs.rs (top apps)
-bundle/Info.plist    bundle metadata
-scripts/bundle.sh    build + bundle + sign
+src/main.rs            app setup, 2 s timer, wiring
+src/menubar.rs         status items, icons, menus
+src/details.rs         detail lines shown in the menus
+src/alerts.rs          alert state machine (pure, unit-tested)
+src/watch.rs           feeds samples to alerts, builds messages, saves alert state
+src/notify.rs          UNUserNotificationCenter wrapper
+src/settings_ui.rs     Edit Thresholds dialog
+src/login.rs           Launch at Login (SMAppService)
+src/config.rs          settings load/save
+src/metrics/           cpu.rs, ram.rs, disk.rs, procs.rs, temp.rs (+ temp/smc.rs)
+bundle/Info.plist      bundle metadata
+bundle/AppIcon.icns    app icon (generated by scripts/make_icon.swift)
+scripts/bundle.sh      build + bundle + sign
+scripts/install.sh     install to /Applications and start
 ```
 
 ## Credits
 
-The measurement approach is informed by [Stats](https://github.com/exelban/stats)
-by Serhiy Mytrovtsiy (MIT). See [CREDITS](CREDITS).
+The measurement approach (RAM formula, temperature sensors and SMC key lists) is
+adapted from [Stats](https://github.com/exelban/stats) by Serhiy Mytrovtsiy (MIT).
+See [CREDITS](CREDITS).

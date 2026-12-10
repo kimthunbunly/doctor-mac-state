@@ -86,6 +86,12 @@ pub fn lines(
                 Some(v) => format!("Usage: {v:.0}%"),
                 None => "Usage: measuring…".into(),
             }));
+            if let Some(t) = s.temp_c {
+                out.push(DetailLine::new(format!(
+                    "Temperature: {t:.0}°C (average of {} sensors)",
+                    temp.1
+                )));
+            }
             out.extend(cpu.describe().map(DetailLine::new));
             out.extend(load_avg().map(DetailLine::new));
             match procs {

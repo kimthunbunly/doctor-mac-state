@@ -101,11 +101,20 @@ impl MetricKind {
 }
 
 /// One metric's current display value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Reading {
     pub kind: MetricKind,
     pub value: Option<f64>,
     /// Show the number in red.
+    pub alert: bool,
+    /// Extra value shown right after this one, e.g. CPU temperature
+    /// "(43°)" after the CPU percentage; red on its own when `alert`.
+    pub suffix: Option<Suffix>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Suffix {
+    pub text: String,
     pub alert: bool,
 }
 
@@ -131,6 +140,7 @@ pub enum Action {
     EditThresholds,
     SendTestNotification,
     OpenNotificationSettings,
+    ToggleLaunchAtLogin,
 }
 
 /// Menu state that can change without rebuilding the status items.
@@ -141,6 +151,7 @@ pub struct MenuModel {
     pub alert_metrics: Vec<Metric>,
     /// Shown greyed at the top of the Notifications submenu when not `None`.
     pub permission_problem: Option<&'static str>,
+    pub launch_at_login: bool,
 }
 
 fn alert_label(m: Metric) -> &'static str {
@@ -279,6 +290,11 @@ define_class!(
             fire_action(Action::OpenNotificationSettings);
         }
 
+        #[unsafe(method(toggleLaunchAtLogin:))]
+        fn toggle_launch_at_login(&self, _sender: Option<&AnyObject>) {
+            fire_action(Action::ToggleLaunchAtLogin);
+        }
+
         #[unsafe(method(toggleShow:))]
         fn toggle_show(&self, sender: &NSMenuItem) {
             if let Some(k) = MetricKind::from_index(sender.tag()) {
@@ -307,6 +323,7 @@ struct Entry {
     permission_item: Retained<NSMenuItem>,
     permission_settings_item: Retained<NSMenuItem>,
     test_item: Retained<NSMenuItem>,
+    login_item: Retained<NSMenuItem>,
     /// Text last drawn; skips redundant redraws (keeps our CPU use low).
     last_key: String,
 }
@@ -320,6 +337,8 @@ pub struct MenuBar {
     combined: bool,
     /// Metrics shown, in display order.
     visible: Vec<MetricKind>,
+    /// Metrics switched on in settings (checkmarks of the Show toggles).
+    checked: Vec<MetricKind>,
     /// Metrics that can be shown at all (temperature needs a sensor).
     available: Vec<MetricKind>,
 }
@@ -328,6 +347,7 @@ impl MenuBar {
     pub fn new(
         combined: bool,
         visible: Vec<MetricKind>,
+        checked: Vec<MetricKind>,
         available: Vec<MetricKind>,
         mtm: MainThreadMarker,
     ) -> Self {
@@ -336,7 +356,7 @@ impl MenuBar {
             unsafe { NSFontWeightRegular },
         );
         let mut bar =
-            Self { entries: Vec::new(), handler: MenuHandler::new(mtm), font, combined, visible, available };
+            Self { entries: Vec::new(), handler: MenuHandler::new(mtm), font, combined, visible, checked, available };
         bar.build(mtm);
         bar
     }
@@ -346,13 +366,20 @@ impl MenuBar {
     }
 
     /// Switch layout: removes the current status items and creates new ones.
-    pub fn set_layout(&mut self, combined: bool, visible: Vec<MetricKind>, mtm: MainThreadMarker) {
+    pub fn set_layout(
+        &mut self,
+        combined: bool,
+        visible: Vec<MetricKind>,
+        checked: Vec<MetricKind>,
+        mtm: MainThreadMarker,
+    ) {
         let bar = NSStatusBar::systemStatusBar();
         for e in self.entries.drain(..) {
             bar.removeStatusItem(&e.item);
         }
         self.combined = combined;
         self.visible = visible;
+        self.checked = checked;
         self.build(mtm);
     }
 
@@ -412,13 +439,13 @@ impl MenuBar {
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         for k in self.available.clone() {
-            let shown = self.visible.contains(&k);
+            let shown = self.checked.contains(&k);
             let it = menu_item(k.show_label(), Some(sel!(toggleShow:)), "", mtm);
             unsafe { it.setTarget(Some(&self.handler)) };
             it.setTag(k.index());
             it.setState(if shown { NSControlStateValueOn } else { NSControlStateValueOff });
             // Never allow hiding the last visible item: the app would become unreachable.
-            it.setEnabled(!(shown && self.visible.len() == 1));
+            it.setEnabled(!(shown && self.checked.len() == 1));
             menu.addItem(&it);
         }
         let combine = menu_item("Combine into One Item", Some(sel!(toggleCombined:)), "", mtm);
@@ -450,6 +477,8 @@ impl MenuBar {
         let notif = menu_item("Notifications", None, "", mtm);
         notif.setSubmenu(Some(&sub));
         menu.addItem(&notif);
+        let login_item = self.action_item("Launch at Login", sel!(toggleLaunchAtLogin:), mtm);
+        menu.addItem(&login_item);
         // Hidden test item: visible only when ⌥ is held while opening the menu.
         let test_item = self.action_item("Send Test Notification", sel!(sendTestNotification:), mtm);
         test_item.setHidden(true);
@@ -472,10 +501,11 @@ impl MenuBar {
             permission_item,
             permission_settings_item,
             test_item,
+            login_item,
             last_key: String::new(),
         };
         let placeholder: Vec<_> =
-            e.kinds.iter().map(|&kind| Reading { kind, value: None, alert: false }).collect();
+            e.kinds.iter().map(|&kind| Reading { kind, value: None, alert: false, suffix: None }).collect();
         self.draw(&mut e, &placeholder, mtm);
         e
     }
@@ -485,7 +515,7 @@ impl MenuBar {
         let mut entries = std::mem::take(&mut self.entries);
         for e in &mut entries {
             let mine: Vec<Reading> =
-                readings.iter().filter(|r| e.kinds.contains(&r.kind)).copied().collect();
+                readings.iter().filter(|r| e.kinds.contains(&r.kind)).cloned().collect();
             self.draw(e, &mine, mtm);
         }
         self.entries = entries;
@@ -493,7 +523,13 @@ impl MenuBar {
 
     fn draw(&self, e: &mut Entry, readings: &[Reading], mtm: MainThreadMarker) {
         let pad = self.combined;
-        let key: String = readings.iter().map(|r| format!("{}{} ", r.text(pad), r.alert)).collect();
+        let key: String = readings
+            .iter()
+            .map(|r| {
+                let sfx = r.suffix.as_ref().map(|s| format!("{}{}", s.text, s.alert)).unwrap_or_default();
+                format!("{}{}{sfx} ", r.text(pad), r.alert)
+            })
+            .collect();
         if key == e.last_key {
             return;
         }
@@ -510,6 +546,9 @@ impl MenuBar {
             }
             // Thin space (U+2009) between icon and number: narrower than a normal space.
             title.appendAttributedString(&self.styled(&format!("\u{2009}{}", r.text(pad)), r.alert));
+            if let Some(s) = &r.suffix {
+                title.appendAttributedString(&self.styled(&s.text, s.alert));
+            }
         }
         button.setAttributedTitle(&title);
         e.last_key = key;
@@ -579,6 +618,11 @@ impl MenuBar {
                 }
             }
             e.test_item.setHidden(!e.watch.ivars().option_held.get());
+            e.login_item.setState(if model.launch_at_login {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
         }
     }
 

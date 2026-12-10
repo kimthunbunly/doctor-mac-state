@@ -44,6 +44,9 @@ const HID_EVENT_FIELD_TEMPERATURE: i32 = 15 << 16;
 
 /// Smooth over a few samples to avoid flicker.
 const SMOOTHING: usize = 3;
+/// HID sensors read per tick (round-robin). Each read is a round trip to
+/// the HID daemon, so reading all ~26 every 2 s would cost ~1% CPU alone.
+const HID_READS_PER_TICK: usize = 4;
 
 pub fn plausible(c: f64) -> bool {
     c.is_finite() && (15.0..=130.0).contains(&c)
@@ -61,6 +64,9 @@ struct HidProvider {
     services: CFTypeRef,
     /// (name, service) for the CPU sensors; services are owned by `services`.
     cpu: Vec<(String, CFTypeRef)>,
+    /// Latest reading per CPU sensor.
+    last: Vec<Option<f64>>,
+    cursor: usize,
 }
 
 impl HidProvider {
@@ -80,12 +86,14 @@ impl HidProvider {
                 CFRelease(client);
                 return None;
             }
-            let mut p = Self { client, services, cpu: Vec::new() };
+            let mut p = Self { client, services, cpu: Vec::new(), last: Vec::new(), cursor: 0 };
             for (name, svc) in p.all() {
                 if is_cpu_sensor(&name) {
                     p.cpu.push((name, svc));
                 }
             }
+            // First reading: all sensors once.
+            p.last = p.cpu.iter().map(|(_, s)| Self::read_one(*s)).collect();
             if p.cpu.is_empty() { None } else { Some(p) }
         }
     }
@@ -122,8 +130,15 @@ impl HidProvider {
         }
     }
 
-    fn read(&self) -> Option<f64> {
-        average(self.cpu.iter().filter_map(|(_, s)| Self::read_one(*s)))
+    /// Refresh a few sensors (round-robin) and average the latest values.
+    fn read(&mut self) -> Option<f64> {
+        let n = self.cpu.len();
+        for _ in 0..HID_READS_PER_TICK.min(n) {
+            let i = self.cursor % n;
+            self.last[i] = Self::read_one(self.cpu[i].1);
+            self.cursor = (self.cursor + 1) % n;
+        }
+        average(self.last.iter().flatten().copied())
     }
 }
 
@@ -154,7 +169,7 @@ pub struct TempMeter {
 impl TempMeter {
     /// Probe sensors once at startup.
     pub fn new() -> Self {
-        let source = match HidProvider::new().filter(|p| p.read().is_some()) {
+        let source = match HidProvider::new().filter(|p| p.last.iter().any(|v| v.is_some())) {
             Some(p) => {
                 log::info!("temperature: HID, {} CPU sensors", p.cpu.len());
                 Some(Source::Hid(p))

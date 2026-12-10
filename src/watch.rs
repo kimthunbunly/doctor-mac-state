@@ -61,6 +61,15 @@ impl AlertEngine {
         Self { states: config::load_json(STATE_FILE).unwrap_or_default() }
     }
 
+    /// After sleep: forget "over since" timers, so time asleep doesn't
+    /// count towards "high for N seconds".
+    pub fn reset_pending(&mut self) {
+        for st in self.states.values_mut() {
+            st.warning.over_since = None;
+            st.critical.over_since = None;
+        }
+    }
+
     /// Feed the latest sample; returns alerts that fired.
     pub fn check(&mut self, s: &Sample, temp_c: Option<f64>, cfg: &AlertConfig) -> Vec<Fired> {
         let t = now();
